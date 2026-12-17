@@ -1,0 +1,40 @@
+[package]
+name = "mod-previewer"
+version = "0.3.0"
+edition = "2021"
+default-run = "mod-previewer"
+description = "Universal UnityFS / Live2D / 3D / Texture Mod Previewer, Editor & MCP Server in Rust"
+
+[lib]
+name = "mod_previewer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mod-previewer"
+path = "src/main.rs"
+
+[[bin]]
+name = "mod-previewer-mcp"
+path = "src/bin/mod-previewer-mcp.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+egui = "0.31"
+glow = "0.16"
+rfd = "0.15"
+mocari = "0.2"
+texture2ddecoder = "0.1"
+lz4_flex = "0.11"
+lzma-rs = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32fast = "1"
+bytemuck = { version = "1", features = ["derive"] }
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
