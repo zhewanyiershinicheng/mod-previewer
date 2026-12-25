@@ -256,6 +256,11 @@ impl SerializedFile {
     }
 
     pub fn read_object_value(&self, obj: &ObjectInfo) -> Result<UnityValue> {
+        let slice = self.object_slice(obj)?;
+        self.read_object_value_from_slice(obj, slice)
+    }
+
+    pub fn read_object_value_from_slice(&self, obj: &ObjectInfo, slice: &[u8]) -> Result<UnityValue> {
         let ty = self
             .types
             .get(obj.type_id)
@@ -267,7 +272,6 @@ impl SerializedFile {
                 class_id_name(obj.class_id)
             );
         }
-        let slice = self.object_slice(obj)?;
         let mut reader = EndianReader::new(slice, self.big_endian);
         let (val, _) = read_node(&ty.nodes, 0, &mut reader)?;
         Ok(val)
@@ -289,6 +293,40 @@ impl SerializedFile {
         let mut writer = EndianWriter::new(self.big_endian);
         write_node(&ty.nodes, 0, val, &mut writer)?;
         Ok(writer.into_bytes())
+    }
+
+    /// Merge a JSON patch onto `val` with full TypeTree awareness (supports resizing arrays
+    /// and patching binary Bytes fields via `{"$base64": "..."}`, `{"$file": "..."}`, or byte arrays).
+    pub fn merge_object_json(
+        &self,
+        obj: &ObjectInfo,
+        val: &mut UnityValue,
+        json: &serde_json::Value,
+    ) -> Result<()> {
+        let ty = self
+            .types
+            .get(obj.type_id)
+            .ok_or_else(|| anyhow!("Invalid type_id {}", obj.type_id))?;
+        if ty.nodes.is_empty() {
+            return val.merge_json(json);
+        }
+        merge_node_json(&ty.nodes, 0, val, json)
+    }
+
+    /// Return the TypeTree schema for `obj` as structured JSON so callers can inspect exact field names & types.
+    pub fn typetree_to_json(&self, obj: &ObjectInfo) -> Result<serde_json::Value> {
+        let ty = self
+            .types
+            .get(obj.type_id)
+            .ok_or_else(|| anyhow!("Invalid type_id {}", obj.type_id))?;
+        if ty.nodes.is_empty() {
+            bail!(
+                "TypeTree not present for class {} ({})",
+                obj.class_id,
+                class_id_name(obj.class_id)
+            );
+        }
+        Ok(typetree_node_to_json(&ty.nodes, 0))
     }
 
     /// Rebuild this `SerializedFile` with optional per-object raw binary overrides (`path_id -> bytes`).
@@ -485,6 +523,22 @@ impl UnityValue {
                 // Keep original bytes when `<Bytes len=...>` placeholder is untouched
                 if !js.starts_with("<Bytes ") {
                     bail!("Cannot overwrite binary Bytes field directly with plain text");
+                }
+            }
+            (UnityValue::Bytes(b), serde_json::Value::Object(map)) => {
+                if let Some(b64) = map.get("$base64").and_then(|v| v.as_str()) {
+                    *b = decode_base64_bytes(b64)?;
+                } else if let Some(fp) = map.get("$file").and_then(|v| v.as_str()) {
+                    *b = std::fs::read(fp)?;
+                } else {
+                    bail!("Bytes object patch must specify '$base64' or '$file'");
+                }
+            }
+            (UnityValue::String(s), serde_json::Value::Object(map)) => {
+                if let Some(fp) = map.get("$file").and_then(|v| v.as_str()) {
+                    *s = std::fs::read_to_string(fp)?;
+                } else {
+                    bail!("String object patch must specify '$file'");
                 }
             }
             (UnityValue::Bytes(b), serde_json::Value::Array(arr)) => {
@@ -699,8 +753,100 @@ impl UnityValue {
         Some((fid, pid))
     }
 
+    /// Navigate nested fields/arrays by dot or bracket path (e.g. `"m_SavedProperties.m_TexEnvs.0.first"`).
+    pub fn get_by_path(&self, path: &str) -> Option<&UnityValue> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Some(self);
+        }
+        let mut cur = self;
+        for raw_seg in trimmed.split('.') {
+            if raw_seg.is_empty() {
+                continue;
+            }
+            // Support optional `[idx]` suffixes on segments, e.g. `m_Component[0]`
+            let mut rest = raw_seg;
+            while !rest.is_empty() {
+                if let Some(br_open) = rest.find('[') {
+                    let key = &rest[..br_open];
+                    if !key.is_empty() {
+                        cur = cur.step_segment(key)?;
+                    }
+                    let after = &rest[br_open + 1..];
+                    let br_close = after.find(']')?;
+                    let idx_str = &after[..br_close];
+                    cur = cur.step_segment(idx_str)?;
+                    rest = &after[br_close + 1..];
+                } else {
+                    cur = cur.step_segment(rest)?;
+                    break;
+                }
+            }
+        }
+        Some(cur)
+    }
+
+    fn step_segment(&self, seg: &str) -> Option<&UnityValue> {
+        match self {
+            UnityValue::Object(fields) => {
+                if let Some((_, v)) = fields.iter().find(|(k, _)| k == seg) {
+                    return Some(v);
+                }
+                // Transparently unwrap Unity's single-field `Array` wrapper if indexing numerically
+                if fields.len() == 1 && fields[0].0 == "Array" {
+                    return fields[0].1.step_segment(seg);
+                }
+                None
+            }
+            UnityValue::Array(items) => seg.parse::<usize>().ok().and_then(|i| items.get(i)),
+            _ => None,
+        }
+    }
+
+    /// Recursively collect all `PPtr` references `(field_path, m_FileID, m_PathID)` inside this value.
+    pub fn collect_pptrs(&self, prefix: &str, out: &mut Vec<(String, i32, i64)>) {
+        match self {
+            UnityValue::Object(fields) => {
+                if fields.len() == 2 {
+                    if let Some((fid, pid)) = self.as_pptr() {
+                        if pid != 0 {
+                            out.push((prefix.to_string(), fid, pid));
+                        }
+                        return;
+                    }
+                }
+                for (k, v) in fields {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{}.{}", prefix, k)
+                    };
+                    v.collect_pptrs(&next, out);
+                }
+            }
+            UnityValue::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let next = format!("{}[{}]", prefix, i);
+                    item.collect_pptrs(&next, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn to_json_preview(&self, max_array_items: usize) -> serde_json::Value {
+        self.to_json_with_limits(Some(max_array_items), Some(2000))
+    }
+
+    /// Convert to JSON with configurable array/string truncation limits (`None` = untruncated).
+    pub fn to_json_with_limits(
+        &self,
+        max_array_items: Option<usize>,
+        max_string_len: Option<usize>,
+    ) -> serde_json::Value {
         use serde_json::{Map, Number, Value};
+        let arr_lim = max_array_items.filter(|&n| n > 0);
+        let str_lim = max_string_len.filter(|&n| n > 0);
         match self {
             UnityValue::Bool(b) => Value::Bool(*b),
             UnityValue::Int(i) => Value::Number((*i).into()),
@@ -709,11 +855,13 @@ impl UnityValue {
                 .map(Value::Number)
                 .unwrap_or_else(|| Value::String(format!("{}", f))),
             UnityValue::String(s) => {
-                if s.len() > 2000 {
-                    Value::String(format!("{}... ({} bytes)", &s[..s.floor_char_boundary(2000)], s.len()))
-                } else {
-                    Value::String(s.clone())
+                if let Some(lim) = str_lim {
+                    if s.len() > lim {
+                        let cut = floor_char_boundary_compat(s, lim);
+                        return Value::String(format!("{}... ({} bytes)", &s[..cut], s.len()));
+                    }
                 }
+                Value::String(s.clone())
             }
             UnityValue::Bytes(b) => {
                 let preview_len = b.len().min(32);
@@ -722,63 +870,273 @@ impl UnityValue {
                     .map(|x| format!("{:02X}", x))
                     .collect::<Vec<_>>()
                     .join(" ");
-                Value::String(format!("<Bytes len={} head=[{}{}]>", b.len(), hex, if b.len() > 32 { " ..." } else { "" }))
+                Value::String(format!(
+                    "<Bytes len={} head=[{}{}]>",
+                    b.len(),
+                    hex,
+                    if b.len() > 32 { " ..." } else { "" }
+                ))
             }
             UnityValue::FloatArray(v) => {
-                if v.len() > max_array_items {
-                    let mut out: Vec<Value> = v[..max_array_items]
-                        .iter()
-                        .map(|&f| Number::from_f64(f as f64).map(Value::Number).unwrap_or(Value::Null))
-                        .collect();
-                    out.push(Value::String(format!("... (+{} more floats)", v.len() - max_array_items)));
-                    Value::Array(out)
-                } else {
-                    Value::Array(
-                        v.iter()
-                            .map(|&f| Number::from_f64(f as f64).map(Value::Number).unwrap_or(Value::Null))
-                            .collect(),
-                    )
+                if let Some(lim) = arr_lim {
+                    if v.len() > lim {
+                        let mut out: Vec<Value> = v[..lim]
+                            .iter()
+                            .map(|&f| {
+                                Number::from_f64(f as f64)
+                                    .map(Value::Number)
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect();
+                        out.push(Value::String(format!("... (+{} more floats)", v.len() - lim)));
+                        return Value::Array(out);
+                    }
                 }
+                Value::Array(
+                    v.iter()
+                        .map(|&f| {
+                            Number::from_f64(f as f64)
+                                .map(Value::Number)
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect(),
+                )
             }
             UnityValue::IntArray(v) => {
-                if v.len() > max_array_items {
-                    let mut out: Vec<Value> = v[..max_array_items].iter().map(|&x| Value::Number(x.into())).collect();
-                    out.push(Value::String(format!("... (+{} more ints)", v.len() - max_array_items)));
-                    Value::Array(out)
-                } else {
-                    Value::Array(v.iter().map(|&x| Value::Number(x.into())).collect())
+                if let Some(lim) = arr_lim {
+                    if v.len() > lim {
+                        let mut out: Vec<Value> =
+                            v[..lim].iter().map(|&x| Value::Number(x.into())).collect();
+                        out.push(Value::String(format!("... (+{} more ints)", v.len() - lim)));
+                        return Value::Array(out);
+                    }
                 }
+                Value::Array(v.iter().map(|&x| Value::Number(x.into())).collect())
             }
             UnityValue::UIntArray(v) => {
-                if v.len() > max_array_items {
-                    let mut out: Vec<Value> = v[..max_array_items].iter().map(|&x| Value::Number(x.into())).collect();
-                    out.push(Value::String(format!("... (+{} more uints)", v.len() - max_array_items)));
-                    Value::Array(out)
-                } else {
-                    Value::Array(v.iter().map(|&x| Value::Number(x.into())).collect())
+                if let Some(lim) = arr_lim {
+                    if v.len() > lim {
+                        let mut out: Vec<Value> =
+                            v[..lim].iter().map(|&x| Value::Number(x.into())).collect();
+                        out.push(Value::String(format!("... (+{} more uints)", v.len() - lim)));
+                        return Value::Array(out);
+                    }
                 }
+                Value::Array(v.iter().map(|&x| Value::Number(x.into())).collect())
             }
             UnityValue::Array(items) => {
-                if items.len() > max_array_items {
-                    let mut out: Vec<Value> = items[..max_array_items]
-                        .iter()
-                        .map(|x| x.to_json_preview(max_array_items))
-                        .collect();
-                    out.push(Value::String(format!("... (+{} more items)", items.len() - max_array_items)));
-                    Value::Array(out)
-                } else {
-                    Value::Array(items.iter().map(|x| x.to_json_preview(max_array_items)).collect())
+                if let Some(lim) = arr_lim {
+                    if items.len() > lim {
+                        let mut out: Vec<Value> = items[..lim]
+                            .iter()
+                            .map(|x| x.to_json_with_limits(max_array_items, max_string_len))
+                            .collect();
+                        out.push(Value::String(format!(
+                            "... (+{} more items)",
+                            items.len() - lim
+                        )));
+                        return Value::Array(out);
+                    }
                 }
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|x| x.to_json_with_limits(max_array_items, max_string_len))
+                        .collect(),
+                )
             }
             UnityValue::Object(fields) => {
                 let mut map = Map::new();
                 for (k, v) in fields {
-                    map.insert(k.clone(), v.to_json_preview(max_array_items));
+                    map.insert(k.clone(), v.to_json_with_limits(max_array_items, max_string_len));
                 }
                 Value::Object(map)
             }
         }
     }
+}
+
+fn floor_char_boundary_compat(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+pub fn decode_base64_bytes(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => bail!("Invalid base64 byte: 0x{:02X}", b),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn typetree_node_to_json(nodes: &[TypeTreeNode], idx: usize) -> serde_json::Value {
+    let node = &nodes[idx];
+    let end = subtree_end(nodes, idx);
+    let mut children = Vec::new();
+    let mut c = idx + 1;
+    while c < end {
+        children.push(typetree_node_to_json(nodes, c));
+        c = subtree_end(nodes, c);
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), serde_json::json!(node.name));
+    obj.insert("type".into(), serde_json::json!(node.type_name));
+    if node.byte_size >= 0 {
+        obj.insert("byte_size".into(), serde_json::json!(node.byte_size));
+    }
+    if node.needs_align() {
+        obj.insert("align4".into(), serde_json::json!(true));
+    }
+    if (node.type_flags & 1) != 0 || node.type_name == "Array" {
+        obj.insert("is_array".into(), serde_json::json!(true));
+    }
+    if !children.is_empty() {
+        obj.insert("children".into(), serde_json::Value::Array(children));
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn default_unity_value_for_node(nodes: &[TypeTreeNode], idx: usize) -> UnityValue {
+    let node = &nodes[idx];
+    let end = subtree_end(nodes, idx);
+    match node.type_name.as_str() {
+        "SInt8" | "SInt16" | "short" | "SInt32" | "int" | "SInt64" | "long long" => {
+            UnityValue::Int(0)
+        }
+        "UInt8" | "char" | "UInt16" | "unsigned short" | "UInt32" | "unsigned int" | "Type*"
+        | "UInt64" | "unsigned long long" | "FileSize" => UnityValue::UInt(0),
+        "float" | "double" => UnityValue::Float(0.0),
+        "bool" => UnityValue::Bool(false),
+        "string" => UnityValue::String(String::new()),
+        "TypelessData" => UnityValue::Bytes(Vec::new()),
+        _ => {
+            let is_array = node.type_name == "Array" || (node.type_flags & 1) != 0;
+            let arr_idx = if is_array {
+                Some(idx)
+            } else if idx + 1 < end
+                && (nodes[idx + 1].type_name == "Array" || (nodes[idx + 1].type_flags & 1) != 0)
+                && subtree_end(nodes, idx + 1) == end
+            {
+                Some(idx + 1)
+            } else {
+                None
+            };
+            if let Some(ai) = arr_idx {
+                if ai + 2 < end && !nodes[ai + 2].needs_align() {
+                    match nodes[ai + 2].type_name.as_str() {
+                        "UInt8" | "SInt8" | "char" => return UnityValue::Bytes(Vec::new()),
+                        "float" => return UnityValue::FloatArray(Vec::new()),
+                        "SInt32" | "int" => return UnityValue::IntArray(Vec::new()),
+                        "UInt32" | "unsigned int" => return UnityValue::UIntArray(Vec::new()),
+                        _ => {}
+                    }
+                }
+                return UnityValue::Array(Vec::new());
+            }
+            let mut fields = Vec::new();
+            let mut c = idx + 1;
+            while c < end {
+                let name = nodes[c].name.clone();
+                fields.push((name, default_unity_value_for_node(nodes, c)));
+                c = subtree_end(nodes, c);
+            }
+            UnityValue::Object(fields)
+        }
+    }
+}
+
+fn merge_node_json(
+    nodes: &[TypeTreeNode],
+    idx: usize,
+    val: &mut UnityValue,
+    json: &serde_json::Value,
+) -> Result<()> {
+    let node = &nodes[idx];
+    let end = subtree_end(nodes, idx);
+    let is_array = node.type_name == "Array" || (node.type_flags & 1) != 0;
+    let arr_idx = if is_array {
+        Some(idx)
+    } else if idx + 1 < end
+        && (nodes[idx + 1].type_name == "Array" || (nodes[idx + 1].type_flags & 1) != 0)
+        && subtree_end(nodes, idx + 1) == end
+    {
+        Some(idx + 1)
+    } else {
+        None
+    };
+
+    if let Some(ai) = arr_idx {
+        if let (UnityValue::Array(items), serde_json::Value::Array(jarr)) = (&mut *val, json) {
+            let has_ellipsis = jarr
+                .last()
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| s.starts_with("... (+"));
+            let elem_idx = ai + 2;
+            if has_ellipsis {
+                for (item, jitem) in items.iter_mut().zip(jarr.iter().take(jarr.len() - 1)) {
+                    if elem_idx < end {
+                        merge_node_json(nodes, elem_idx, item, jitem)?;
+                    } else {
+                        item.merge_json(jitem)?;
+                    }
+                }
+            } else if elem_idx < end {
+                let mut new_items = Vec::with_capacity(jarr.len());
+                for (i, jitem) in jarr.iter().enumerate() {
+                    let mut elem = if i < items.len() {
+                        items[i].clone()
+                    } else {
+                        default_unity_value_for_node(nodes, elem_idx)
+                    };
+                    merge_node_json(nodes, elem_idx, &mut elem, jitem)?;
+                    new_items.push(elem);
+                }
+                *items = new_items;
+            }
+            return Ok(());
+        }
+        return val.merge_json(json);
+    }
+
+    if let (UnityValue::Object(fields), serde_json::Value::Object(map)) = (&mut *val, json) {
+        let mut child_idx = idx + 1;
+        while child_idx < end {
+            let fname = &nodes[child_idx].name;
+            if let Some(jv) = map.get(fname) {
+                if let Some((_, fv)) = fields.iter_mut().find(|(k, _)| k == fname) {
+                    merge_node_json(nodes, child_idx, fv, jv)?;
+                }
+            }
+            child_idx = subtree_end(nodes, child_idx);
+        }
+        return Ok(());
+    }
+
+    val.merge_json(json)
 }
 
 pub struct EndianReader<'a> {

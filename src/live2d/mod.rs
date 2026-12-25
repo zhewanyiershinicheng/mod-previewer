@@ -133,6 +133,10 @@ pub struct Live2dPhysicsEngine {
 }
 
 impl Live2dPhysicsEngine {
+    pub fn physics3(&self) -> &Physics3 {
+        &self.physics
+    }
+
     pub fn from_json_str(source: &str) -> Result<Self> {
         let physics =
             Physics3::from_json_str(source).map_err(|e| anyhow!("解析 physics3.json 失败: {}", e))?;
@@ -992,6 +996,89 @@ impl Live2dScene {
         None
     }
 
+    /// Pixel-exact hit-test returning ALL drawables covering `world_pos` front-to-back (including sampled alpha & UV).
+    pub fn pick_all_drawables_at_world(
+        &self,
+        world_pos: [f32; 2],
+        alpha_threshold: u8,
+        include_hidden: bool,
+    ) -> Vec<(usize, Option<usize>, [f32; 2], u8)> {
+        let meshes = self.runtime.meshes();
+        let infos: Vec<_> = meshes
+            .iter()
+            .map(mocari::render::common::DrawableInfo::from_mesh)
+            .collect();
+        let order = mocari::render::common::draw_order_indices(&infos);
+        let solo = self.effective_solo_drawables();
+        let mut hits = Vec::new();
+
+        for &didx in order.iter().rev() {
+            if let Some(ref allow) = solo {
+                if !allow.contains(&didx) {
+                    continue;
+                }
+            }
+            let mesh = &meshes[didx];
+            if (!include_hidden && mesh.opacity() <= 0.01)
+                || mesh.indices().is_empty()
+                || mesh.vertices().is_empty()
+            {
+                continue;
+            }
+            let verts = mesh.vertices();
+            let tex = usize::try_from(mesh.texture_index())
+                .ok()
+                .and_then(|ti| self.textures.get(ti))
+                .or_else(|| self.textures.first());
+
+            for tri in mesh.indices().chunks_exact(3) {
+                let (v0, v1, v2) = (
+                    &verts[tri[0] as usize],
+                    &verts[tri[1] as usize],
+                    &verts[tri[2] as usize],
+                );
+                let p0 = v0.position();
+                let p1 = v1.position();
+                let p2 = v2.position();
+                let area = (p2[0] - p0[0]) * (p1[1] - p0[1]) - (p2[1] - p0[1]) * (p1[0] - p0[0]);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let inv = 1.0 / area;
+                let w0 = ((world_pos[0] - p1[0]) * (p2[1] - p1[1])
+                    - (world_pos[1] - p1[1]) * (p2[0] - p1[0]))
+                    * inv;
+                let w1 = ((world_pos[0] - p2[0]) * (p0[1] - p2[1])
+                    - (world_pos[1] - p2[1]) * (p0[0] - p2[0]))
+                    * inv;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    let uv0 = v0.uv();
+                    let uv1 = v1.uv();
+                    let uv2 = v2.uv();
+                    let u = (uv0[0] * w0 + uv1[0] * w1 + uv2[0] * w2).clamp(0.0, 1.0);
+                    let v = (uv0[1] * w0 + uv1[1] * w1 + uv2[1] * w2).clamp(0.0, 1.0);
+                    let sampled_alpha = if let Some(t) = tex {
+                        let px = ((u * (t.width.saturating_sub(1)) as f32).round() as usize)
+                            .min(t.width.saturating_sub(1) as usize);
+                        let py = ((v * (t.height.saturating_sub(1)) as f32).round() as usize)
+                            .min(t.height.saturating_sub(1) as usize);
+                        let a_idx = (py * t.width as usize + px) * 4 + 3;
+                        t.rgba.get(a_idx).copied().unwrap_or(255)
+                    } else {
+                        255
+                    };
+                    if sampled_alpha >= alpha_threshold {
+                        let p_idx = self.drawable_parent_parts.get(didx).copied().flatten();
+                        hits.push((didx, p_idx, [u, v], sampled_alpha));
+                        break;
+                    }
+                }
+            }
+        }
+        hits
+    }
+
     /// Pixel-exact hit-test at Live2D world coordinates (front-to-back by draw order, respecting alpha).
     /// Returns `(drawable_index, owning_part_index)`.
     pub fn pick_drawable_at_world(&self, world_pos: [f32; 2]) -> Option<(usize, Option<usize>)> {
@@ -1058,6 +1145,26 @@ impl Live2dScene {
             }
         }
         None
+    }
+
+    /// Returns true if the Live2D scene is actively animating or converging and needs another frame.
+    pub fn needs_continuous_repaint(&self, target_look: Option<[f32; 2]>) -> bool {
+        if self.playing && self.active_motion.is_some() {
+            return true;
+        }
+        if self.breathing_enabled && self.active_motion.is_none() {
+            return true;
+        }
+        if self.physics_enabled && self.physics.is_some() {
+            return true;
+        }
+        let target = if self.look_at_enabled {
+            target_look.unwrap_or([0.0, 0.0])
+        } else {
+            [0.0, 0.0]
+        };
+        (target[0] - self.smoothed_look[0]).abs() > 1e-3
+            || (target[1] - self.smoothed_look[1]).abs() > 1e-3
     }
 
     pub fn step(&mut self, dt: f32, target_look: Option<[f32; 2]>) {
@@ -1172,6 +1279,15 @@ impl Live2dScene {
     }
 
     pub fn export_standard_live2d_folder(&self, base_dir: &Path) -> Result<(usize, PathBuf)> {
+        self.export_standard_live2d_folder_with_overrides(base_dir, &HashMap::new(), &HashMap::new())
+    }
+
+    pub fn export_standard_live2d_folder_with_overrides(
+        &self,
+        base_dir: &Path,
+        committed_part_ops: &HashMap<String, f32>,
+        committed_param_defs: &HashMap<String, f32>,
+    ) -> Result<(usize, PathBuf)> {
         let safe_name: String = self
             .model_name
             .chars()
@@ -1202,10 +1318,10 @@ impl Live2dScene {
 
         let mut files_written = 0usize;
 
-        // 1. Write .moc3 (permanently baking any live manual part hides / parameter overrides!)
+        // 1. Write .moc3 (permanently baking any live + committed part hides / parameter overrides!)
         let moc_file = format!("{}.moc3", safe_name);
         let (final_moc, _) = self
-            .baked_moc3_bytes(&HashMap::new(), &HashMap::new())
+            .baked_moc3_bytes(committed_part_ops, committed_param_defs)
             .unwrap_or_else(|_| (self.moc3_bytes.clone(), false));
         std::fs::write(out_dir.join(&moc_file), &final_moc)?;
         files_written += 1;

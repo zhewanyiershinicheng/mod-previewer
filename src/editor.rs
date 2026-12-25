@@ -7,8 +7,9 @@ use crate::atlas::{repack_texture_atlas, LooseAtlasSprite};
 use crate::live2d::{
     moc3_edit::{
         add_moc3_part, add_moc3_quad_art_mesh, delete_moc3_art_mesh, delete_moc3_part,
-        edit_moc3_art_mesh, remap_moc3_art_mesh_uvs, rename_moc3_part, restore_moc3_mesh_uvs,
-        set_moc3_part_parent, snapshot_moc3_mesh_uvs, ArtMeshEdit, NewArtMeshSpec,
+        edit_moc3_art_mesh, edit_moc3_parameter, remap_moc3_art_mesh_uvs, rename_moc3_part,
+        restore_moc3_mesh_uvs, set_moc3_part_parent, snapshot_moc3_mesh_uvs, ArtMeshEdit,
+        Moc3ParameterEdit, NewArtMeshSpec,
     },
     Live2dPhysicsEngine, Live2dTexture,
 };
@@ -1188,6 +1189,7 @@ impl ModEditSession {
                 for (midx, uvs) in saved_3d {
                     if let Some(m) = unity.meshes.get_mut(midx) {
                         m.uvs = uvs;
+                        self.patch.mesh_replacements.remove(&m.path_id);
                     }
                 }
             }
@@ -1463,6 +1465,7 @@ impl ModEditSession {
                             uv[0] = nu.clamp(0.0, 1.0);
                             uv[1] = (1.0 - nv_top).clamp(0.0, 1.0);
                         }
+                        self.patch.mesh_replacements.insert(mesh.path_id, mesh.clone());
                     }
                 }
             }
@@ -1897,6 +1900,117 @@ impl ModEditSession {
         Ok(name)
     }
 
+    /// Edit a Live2D Parameter's ID, display name, min, max, or default directly inside `.moc3`.
+    pub fn edit_live2d_parameter(
+        &mut self,
+        loaded: &mut LoadedMod,
+        param_idx: usize,
+        edit: Moc3ParameterEdit,
+        display_name: Option<&str>,
+    ) -> Result<String> {
+        self.ensure_orig_moc3(loaded);
+        let Some(ref mut l2d) = loaded.live2d else {
+            bail!("当前 Mod 不包含 Live2D 模型");
+        };
+        let old_id = l2d
+            .runtime
+            .parameter_ids()
+            .get(param_idx)
+            .cloned()
+            .ok_or_else(|| anyhow!("参数索引 {} 无效", param_idx))?;
+        let mut moc = l2d.moc3_bytes.clone();
+        if let Some(ref nid) = edit.new_id {
+            let trimmed = nid.trim();
+            if !trimmed.is_empty() && trimmed != old_id && l2d.runtime.parameter_index(trimmed).is_some() {
+                bail!("参数 ID '{}' 已存在", trimmed);
+            }
+        }
+        edit_moc3_parameter(&mut moc, param_idx, &edit)?;
+        let effective_id = edit
+            .new_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| old_id.clone());
+        if effective_id != old_id {
+            if let Some(old_disp) = l2d.param_display_names.remove(&old_id) {
+                l2d.param_display_names.insert(effective_id.clone(), old_disp);
+            }
+        }
+        if let Some(dn) = display_name {
+            if dn.trim().is_empty() {
+                l2d.param_display_names.remove(&effective_id);
+            } else {
+                l2d.param_display_names
+                    .insert(effective_id.clone(), dn.trim().to_string());
+            }
+        }
+        if let Some(def_v) = edit.default_value {
+            if loaded.unity.is_some() {
+                self.patch.cubism_param_defaults.insert(effective_id.clone(), def_v);
+            }
+        }
+        l2d.reload_moc3_preserving_state(moc.clone())?;
+        if loaded.unity.is_some() {
+            self.patch.moc3_replacement = Some(moc);
+        } else {
+            self.standalone_dirty_count += 1;
+        }
+        self.push_log(format!("编辑参数 [{}]", effective_id));
+        Ok(effective_id)
+    }
+
+    /// Replace a Unity 3D Mesh's geometry from a Wavefront `.obj` file.
+    pub fn replace_mesh_from_obj_file(
+        &mut self,
+        loaded: &mut LoadedMod,
+        mesh_idx: usize,
+        obj_path: &Path,
+    ) -> Result<(usize, usize)> {
+        let Some(ref mut unity) = loaded.unity else {
+            bail!("当前 Mod 不包含 Unity 3D Mesh");
+        };
+        let Some(target) = unity.meshes.get_mut(mesh_idx) else {
+            bail!("Mesh 索引 {} 无效", mesh_idx);
+        };
+        let obj_text = std::fs::read_to_string(obj_path)?;
+        let mut parsed = crate::unity::mesh::DecodedUnityMesh::from_obj_string(&target.name, &obj_text)?;
+        parsed.path_id = target.path_id;
+        let vcnt = parsed.positions.len();
+        let tcnt = parsed.triangle_count();
+        self.patch.mesh_replacements.insert(target.path_id, parsed.clone());
+        *target = parsed;
+        self.push_log(format!("替换 3D Mesh #{} ({} 顶点, {} 三角形)", mesh_idx, vcnt, tcnt));
+        Ok((vcnt, tcnt))
+    }
+
+    /// Apply a raw binary replacement for a Unity TextAsset.
+    pub fn apply_text_binary_edit(
+        &mut self,
+        loaded: &mut LoadedMod,
+        text_idx: usize,
+        raw_bytes: Vec<u8>,
+    ) -> Result<()> {
+        let Some(ref mut unity) = loaded.unity else {
+            bail!("当前 Mod 不包含 Unity TextAsset");
+        };
+        let Some(ta) = unity.text_assets.get_mut(text_idx) else {
+            bail!("TextAsset 索引 {} 无效", text_idx);
+        };
+        self.orig_texts
+            .entry(text_idx)
+            .or_insert_with(|| ta.text.clone());
+        let pid = ta.path_id;
+        let name = ta.name.clone();
+        ta.text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        ta.raw_bytes = raw_bytes.clone();
+        self.patch.text_replacements.remove(&pid);
+        self.patch.text_binary_replacements.insert(pid, raw_bytes);
+        self.push_log(format!("修改二进制文本资源 {}", name));
+        Ok(())
+    }
+
     /// Look up an existing local edit layer for `region_id` on `tex_idx`.
     pub fn get_region_layer(&self, tex_idx: usize, region_id: &str) -> Option<&RegionEditLayer> {
         self.region_edits
@@ -2194,7 +2308,7 @@ impl ModEditSession {
         let parsed_json: serde_json::Value = serde_json::from_str(edited_json_str)
             .map_err(|e| anyhow!("JSON 语法错误: {}", e))?;
         let mut val = sf.read_object_value(obj)?;
-        val.merge_json(&parsed_json)?;
+        sf.merge_object_json(obj, &mut val, &parsed_json)?;
         let serialized = sf.write_object_value(obj, &val)?;
         let byte_len = serialized.len();
 
@@ -2283,7 +2397,32 @@ impl ModEditSession {
                 let Some(ref l2d) = loaded.live2d else {
                     bail!("缺少 Live2D 模型数据");
                 };
-                let (n, out_dir) = l2d.export_standard_live2d_folder(output_path)?;
+                if output_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("moc3"))
+                {
+                    if let Some(parent) = output_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let (baked, _) = l2d.baked_moc3_bytes(
+                        &self.patch.cubism_part_opacities,
+                        &self.patch.cubism_param_defaults,
+                    )?;
+                    std::fs::write(output_path, &baked)?;
+                    return Ok(format!(
+                        "已保存新 .moc3 模型 ({} B) → {}",
+                        baked.len(),
+                        output_path.display()
+                    ));
+                }
+                let (n, out_dir) = l2d.export_standard_live2d_folder_with_overrides(
+                    output_path,
+                    &self.patch.cubism_part_opacities,
+                    &self.patch.cubism_param_defaults,
+                )?;
                 Ok(format!(
                     "已保存新 Live2D Mod 目录（{} 个文件）→ {}",
                     n,
@@ -2294,12 +2433,37 @@ impl ModEditSession {
                 let Some(tex) = loaded.textures().first() else {
                     bail!("缺少图片数据");
                 };
+                if let Some(parent) = output_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
                 let img = image::RgbaImage::from_raw(tex.width, tex.height, tex.rgba.clone())
                     .ok_or_else(|| anyhow!("无效的图片缓冲区"))?;
                 img.save(output_path)?;
                 Ok(format!("已保存新图片 → {}", output_path.display()))
             }
         }
+    }
+
+    /// Also allow overwriting raw texture pixels directly (e.g. after pixel-rect pasting or full compositing).
+    pub fn set_texture_rgba(
+        &mut self,
+        loaded: &mut LoadedMod,
+        tex_idx: usize,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        log_note: String,
+    ) -> Result<()> {
+        self.ensure_orig_texture(loaded, tex_idx);
+        self.replaced_bases.insert(tex_idx, (w, h, rgba));
+        self.tex_adjustments
+            .insert(tex_idx, TextureAdjustments::default());
+        self.region_edits.remove(&tex_idx);
+        self.recompute_texture(loaded, tex_idx)?;
+        self.push_log(log_note);
+        Ok(())
     }
 
     fn push_log(&mut self, msg: String) {

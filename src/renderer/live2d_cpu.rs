@@ -7,6 +7,114 @@ use std::collections::HashMap;
 
 use crate::live2d::{Live2dScene, Live2dTexture};
 
+/// Options for headless CPU Live2D rendering (camera framing, solo auto-framing, hide list, wireframe).
+#[derive(Debug, Clone)]
+pub struct Live2dRenderOptions {
+    pub width: u32,
+    pub height: u32,
+    pub bg_rgba: Option<[u8; 4]>,
+    pub camera_zoom: f32,
+    pub camera_pan: [f32; 2],
+    pub world_rect: Option<[f32; 4]>,
+    pub auto_frame_solo: bool,
+    pub allow_drawables: Option<Vec<usize>>,
+    pub hide_drawables: Vec<usize>,
+    pub wireframe: bool,
+}
+
+impl Default for Live2dRenderOptions {
+    fn default() -> Self {
+        Self {
+            width: 768,
+            height: 768,
+            bg_rgba: Some([18, 22, 30, 255]),
+            camera_zoom: 1.0,
+            camera_pan: [0.0, 0.0],
+            world_rect: None,
+            auto_frame_solo: false,
+            allow_drawables: None,
+            hide_drawables: Vec::new(),
+            wireframe: false,
+        }
+    }
+}
+
+/// Compute the world-space rectangle `[min_x, min_y, max_x, max_y]` mapped into the rendered viewport.
+pub fn compute_live2d_camera_bounds(scene: &Live2dScene, opts: &Live2dRenderOptions) -> [f32; 4] {
+    let base = if let Some(wr) = opts.world_rect {
+        wr
+    } else if opts.auto_frame_solo {
+        let allow = opts
+            .allow_drawables
+            .clone()
+            .or_else(|| scene.effective_solo_drawables());
+        if let Some(ref subset) = allow {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let meshes = scene.runtime.meshes();
+            for &didx in subset {
+                if opts.hide_drawables.contains(&didx) {
+                    continue;
+                }
+                if let Some(m) = meshes.get(didx) {
+                    if m.indices().is_empty() || m.vertices().is_empty() {
+                        continue;
+                    }
+                    for v in m.vertices() {
+                        let [x, y] = v.position();
+                        if x.is_finite() && y.is_finite() {
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+            }
+            if min_x.is_finite() && (max_x - min_x) > 1e-4 && (max_y - min_y) > 1e-4 {
+                [min_x, min_y, max_x, max_y]
+            } else {
+                scene.model_bounds
+            }
+        } else {
+            scene.model_bounds
+        }
+    } else {
+        scene.model_bounds
+    };
+
+    let zoom = opts.camera_zoom.clamp(0.1, 20.0);
+    let bw = (base[2] - base[0]).max(0.05);
+    let bh = (base[3] - base[1]).max(0.05);
+    let cx = (base[0] + base[2]) * 0.5 + opts.camera_pan[0] * bw;
+    let cy = (base[1] + base[3]) * 0.5 + opts.camera_pan[1] * bh;
+    let hw = bw * 0.5 / zoom;
+    let hh = bh * 0.5 / zoom;
+    [cx - hw, cy - hh, cx + hw, cy + hh]
+}
+
+/// Convert rendered pixel `(px, py)` (top-left origin) back to exact Live2D world coordinates `[wx, wy]`.
+pub fn screen_pixel_to_live2d_world(
+    camera_bounds: [f32; 4],
+    width: u32,
+    height: u32,
+    px: f32,
+    py: f32,
+) -> [f32; 2] {
+    let w = width.clamp(64, 4096) as f32;
+    let h = height.clamp(64, 4096) as f32;
+    let cx = (camera_bounds[0] + camera_bounds[2]) * 0.5;
+    let cy = (camera_bounds[1] + camera_bounds[3]) * 0.5;
+    let bw = (camera_bounds[2] - camera_bounds[0]).max(0.05);
+    let bh = (camera_bounds[3] - camera_bounds[1]).max(0.05);
+    let scale = ((w * 0.90) / bw).min((h * 0.90) / bh);
+    let wx = (px - w * 0.5) / scale + cx;
+    let wy = (h * 0.5 - py) / scale + cy;
+    [wx, wy]
+}
+
 /// Headless CPU software renderer for Live2D models.
 /// Used by MCP `render_live2d_preview` and CLI `--render` without needing an OpenGL window.
 pub fn render_live2d_rgba(
@@ -15,16 +123,30 @@ pub fn render_live2d_rgba(
     height: u32,
     bg_rgba: Option<[u8; 4]>,
 ) -> RgbaImage {
-    let w = width.clamp(64, 4096) as usize;
-    let h = height.clamp(64, 4096) as usize;
+    let opts = Live2dRenderOptions {
+        width,
+        height,
+        bg_rgba,
+        ..Default::default()
+    };
+    render_live2d_rgba_with_options(scene, &opts).0
+}
+
+/// Extended headless CPU Live2D renderer returning `(image, camera_bounds_used)`.
+pub fn render_live2d_rgba_with_options(
+    scene: &Live2dScene,
+    opts: &Live2dRenderOptions,
+) -> (RgbaImage, [f32; 4]) {
+    let w = opts.width.clamp(64, 4096) as usize;
+    let h = opts.height.clamp(64, 4096) as usize;
     let meshes = scene.runtime.meshes();
 
     // Compute world-to-pixel transform preserving aspect ratio and fitting bounds (~90%)
-    let b = scene.model_bounds;
+    let b = compute_live2d_camera_bounds(scene, opts);
     let cx = (b[0] + b[2]) * 0.5;
     let cy = (b[1] + b[3]) * 0.5;
-    let bw = (b[2] - b[0]).max(0.1);
-    let bh = (b[3] - b[1]).max(0.1);
+    let bw = (b[2] - b[0]).max(0.05);
+    let bh = (b[3] - b[1]).max(0.05);
     let scale = ((w as f32 * 0.90) / bw).min((h as f32 * 0.90) / bh);
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
@@ -38,12 +160,12 @@ pub fn render_live2d_rgba(
 
     // Premultiplied float RGBA framebuffer
     let mut fb = vec![[0.0f32; 4]; w * h];
-    if let Some([r, g, b, a]) = bg_rgba {
+    if let Some([r, g, b_c, a]) = opts.bg_rgba {
         let af = a as f32 / 255.0;
         let bg = [
             (r as f32 / 255.0) * af,
             (g as f32 / 255.0) * af,
-            (b as f32 / 255.0) * af,
+            (b_c as f32 / 255.0) * af,
             af,
         ];
         fb.fill(bg);
@@ -55,13 +177,19 @@ pub fn render_live2d_rgba(
     // Cache rendered alpha mask buffers keyed by sorted mask drawable indices
     let mut mask_cache: HashMap<Vec<i32>, Vec<f32>> = HashMap::new();
 
-    let solo_drawables = scene.effective_solo_drawables();
+    let solo_drawables = opts
+        .allow_drawables
+        .clone()
+        .or_else(|| scene.effective_solo_drawables());
 
     for &didx in &order {
         if let Some(ref allow) = solo_drawables {
             if !allow.contains(&didx) {
                 continue;
             }
+        }
+        if opts.hide_drawables.contains(&didx) {
+            continue;
         }
         let mesh = &meshes[didx];
         let opacity = mesh.opacity();
@@ -111,7 +239,7 @@ pub fn render_live2d_rgba(
     let mut out = vec![0u8; w * h * 4];
     for (i, px) in fb.iter().enumerate() {
         let a = px[3].clamp(0.0, 1.0);
-        let (r, g, b) = if a > 1e-5 {
+        let (r, g, b_c) = if a > 1e-5 {
             ((px[0] / a).clamp(0.0, 1.0), (px[1] / a).clamp(0.0, 1.0), (px[2] / a).clamp(0.0, 1.0))
         } else {
             (0.0, 0.0, 0.0)
@@ -119,11 +247,73 @@ pub fn render_live2d_rgba(
         let o = i * 4;
         out[o] = (r * 255.0 + 0.5) as u8;
         out[o + 1] = (g * 255.0 + 0.5) as u8;
-        out[o + 2] = (b * 255.0 + 0.5) as u8;
+        out[o + 2] = (b_c * 255.0 + 0.5) as u8;
         out[o + 3] = (a * 255.0 + 0.5) as u8;
     }
 
-    RgbaImage::from_raw(w as u32, h as u32, out).expect("valid RGBA image dimensions")
+    if opts.wireframe {
+        let wire_col = [38u8, 217, 242, 165];
+        for &didx in &order {
+            if let Some(ref allow) = solo_drawables {
+                if !allow.contains(&didx) {
+                    continue;
+                }
+            }
+            if opts.hide_drawables.contains(&didx) {
+                continue;
+            }
+            let mesh = &meshes[didx];
+            if mesh.opacity() <= 0.001 || mesh.indices().is_empty() || mesh.vertices().is_empty() {
+                continue;
+            }
+            let verts = mesh.vertices();
+            for tri in mesh.indices().chunks_exact(3) {
+                let p0 = to_screen(verts[tri[0] as usize].position());
+                let p1 = to_screen(verts[tri[1] as usize].position());
+                let p2 = to_screen(verts[tri[2] as usize].position());
+                draw_wire_line(&mut out, w, h, p0[0], p0[1], p1[0], p1[1], wire_col);
+                draw_wire_line(&mut out, w, h, p1[0], p1[1], p2[0], p2[1], wire_col);
+                draw_wire_line(&mut out, w, h, p2[0], p2[1], p0[0], p0[1], wire_col);
+            }
+        }
+    }
+
+    (
+        RgbaImage::from_raw(w as u32, h as u32, out).expect("valid RGBA image dimensions"),
+        b,
+    )
+}
+
+fn draw_wire_line(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    col: [u8; 4],
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil().min(4096.0) as i32;
+    if steps <= 0 {
+        return;
+    }
+    let a = col[3] as f32 / 255.0;
+    let inv_a = 1.0 - a;
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let x = (x0 + dx * t).round() as i32;
+        let y = (y0 + dy * t).round() as i32;
+        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+            let o = (y as usize * w + x as usize) * 4;
+            rgba[o] = (rgba[o] as f32 * inv_a + col[0] as f32 * a) as u8;
+            rgba[o + 1] = (rgba[o + 1] as f32 * inv_a + col[1] as f32 * a) as u8;
+            rgba[o + 2] = (rgba[o + 2] as f32 * inv_a + col[2] as f32 * a) as u8;
+            rgba[o + 3] = rgba[o + 3].max(col[3]);
+        }
+    }
 }
 
 fn texture_for<'a>(textures: &'a [Live2dTexture], index: i32) -> Option<&'a Live2dTexture> {

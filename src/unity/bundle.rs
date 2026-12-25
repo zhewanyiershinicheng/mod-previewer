@@ -246,7 +246,7 @@ fn parse_unity_fs(data: &[u8]) -> Result<UnityBundleFile> {
     })
 }
 
-fn unity_revision_needs_align(rev: &str) -> bool {
+pub(crate) fn unity_revision_needs_align(rev: &str) -> bool {
     let parts: Vec<u32> = rev
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())

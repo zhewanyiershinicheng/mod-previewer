@@ -259,6 +259,28 @@ fn load_mod_from_directory(dir: &Path, generation: u64) -> Result<LoadedMod> {
         }
     }
 
+    // Check 1-level child directories for an exported Live2D model folder (e.g. <out_dir>/<model_name>/*.model3.json)
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+    for sd in &subdirs {
+        if let Ok(rd) = std::fs::read_dir(sd) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.file_name()
+                        .map(|s| s.to_string_lossy().to_ascii_lowercase().ends_with(".model3.json"))
+                        .unwrap_or(false)
+                {
+                    return load_mod_from_path(&p, generation);
+                }
+            }
+        }
+    }
+
     // Load all images in directory as a texture gallery
     let mut textures = Vec::new();
     for p in &entries {

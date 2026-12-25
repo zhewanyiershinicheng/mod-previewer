@@ -39,7 +39,18 @@ const MASK_BEGIN_INDICES_SLOT: usize = 47;
 const MASK_COUNTS_SLOT: usize = 48;
 const ART_MESH_KEYFORM_COLOR_BEGIN_INDICES_SLOT: usize = 107;
 
+// Deformer slots
+const DEFORMER_IDS_SLOT: usize = 11;
+const DEFORMER_IS_VISIBLE_SLOT: usize = 15;
+const DEFORMER_IS_ENABLED_SLOT: usize = 16;
+const DEFORMER_PARENT_PART_INDICES_SLOT: usize = 17;
+const DEFORMER_PARENT_DEFORMER_INDICES_SLOT: usize = 18;
+const DEFORMER_TYPES_SLOT: usize = 19;
+
 // Parameter slots
+const PARAMETER_IDS_SLOT: usize = 50;
+const PARAMETER_MAX_VALUES_SLOT: usize = 51;
+const PARAMETER_MIN_VALUES_SLOT: usize = 52;
 const PARAMETER_DEFAULT_VALUES_SLOT: usize = 53;
 
 // ArtMesh keyform & geometry slots
@@ -87,6 +98,7 @@ impl UvAffineTransform {
 pub struct NewArtMeshSpec {
     pub id: String,
     pub parent_part_idx: Option<usize>,
+    pub parent_deformer_idx: Option<usize>,
     pub texture_index: i32,
     /// `[min_x, min_y, max_x, max_y]` in model world coordinates
     pub world_rect: [f32; 4],
@@ -101,13 +113,78 @@ pub struct NewArtMeshSpec {
 pub struct ArtMeshEdit {
     pub new_id: Option<String>,
     pub parent_part_idx: Option<Option<usize>>,
+    pub parent_deformer_idx: Option<Option<usize>>,
     pub texture_index: Option<i32>,
     pub blend_mode: Option<u8>, // 0 = normal, 1 = additive, 2 = multiply
+    pub is_visible: Option<bool>,
+    pub is_enabled: Option<bool>,
+    pub is_double_sided: Option<bool>,
+    pub is_inverted_mask: Option<bool>,
+    pub clear_masks: bool,
+    pub copy_masks_from: Option<usize>,
     pub opacity_set: Option<f32>,
+    pub opacity_scale: Option<f32>,
     pub draw_order_set: Option<f32>,
+    pub draw_order_delta: Option<f32>,
     pub translate_xy: Option<[f32; 2]>,
     pub scale_xy: Option<[f32; 2]>,
+    pub rotate_deg: Option<f32>,
     pub uv_rect_set: Option<[f32; 4]>,
+    pub set_vertices: Option<Vec<[f32; 2]>>,
+    pub set_uvs: Option<Vec<[f32; 2]>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Moc3ParameterEdit {
+    pub new_id: Option<String>,
+    pub min_value: Option<f32>,
+    pub max_value: Option<f32>,
+    pub default_value: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Moc3DrawableBinaryMeta {
+    pub parent_deformer_idx: Option<usize>,
+    pub is_visible: bool,
+    pub is_enabled: bool,
+    pub is_double_sided: bool,
+    pub is_inverted_mask: bool,
+    pub blend_mode: u8,
+    pub vertex_count: usize,
+    pub index_count: usize,
+    pub keyform_count: usize,
+    pub keyform_opacities: Vec<f32>,
+    pub keyform_draw_orders: Vec<f32>,
+    pub mask_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Moc3DeformerMeta {
+    pub index: usize,
+    pub id: String,
+    pub deformer_type: &'static str,
+    pub is_visible: bool,
+    pub is_enabled: bool,
+    pub parent_part_idx: Option<usize>,
+    pub parent_deformer_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Moc3StructureSummary {
+    pub version: u8,
+    pub endianness: &'static str,
+    pub byte_size: usize,
+    pub part_count: usize,
+    pub deformer_count: usize,
+    pub warp_deformer_count: usize,
+    pub rotation_deformer_count: usize,
+    pub art_mesh_count: usize,
+    pub parameter_count: usize,
+    pub art_mesh_keyform_count: usize,
+    pub uv_count: usize,
+    pub position_index_count: usize,
+    pub draw_order_group_count: usize,
+    pub deformers: Vec<Moc3DeformerMeta>,
 }
 
 #[inline]
@@ -576,16 +653,73 @@ pub fn edit_moc3_art_mesh(moc: &mut [u8], mesh_idx: usize, edit: &ArtMeshEdit) -
             write_i32(moc, off as usize + mesh_idx * 4, val, e);
         }
     }
+    if let Some(def_opt) = edit.parent_deformer_idx {
+        if let Some(off) = offsets
+            .section_offset(ART_MESH_PARENT_DEFORMER_INDICES_SLOT)
+            .filter(|&o| o != 0)
+        {
+            let def_cnt = counts.deformers() as usize;
+            let val = def_opt
+                .filter(|&d| d < def_cnt)
+                .map(|d| d as i32)
+                .unwrap_or(-1);
+            write_i32(moc, off as usize + mesh_idx * 4, val, e);
+        }
+    }
     if let Some(tidx) = edit.texture_index {
         if let Some(off) = offsets.section_offset(TEXTURE_INDICES_SLOT).filter(|&o| o != 0) {
             write_i32(moc, off as usize + mesh_idx * 4, tidx.max(0), e);
         }
     }
-    if let Some(blend) = edit.blend_mode {
+    if let Some(vis) = edit.is_visible {
+        if let Some(off) = offsets.section_offset(ART_MESH_IS_VISIBLE_SLOT).filter(|&o| o != 0) {
+            write_i32(moc, off as usize + mesh_idx * 4, i32::from(vis), e);
+        }
+    }
+    if let Some(en) = edit.is_enabled {
+        if let Some(off) = offsets.section_offset(ART_MESH_IS_ENABLED_SLOT).filter(|&o| o != 0) {
+            write_i32(moc, off as usize + mesh_idx * 4, i32::from(en), e);
+        }
+    }
+    if edit.blend_mode.is_some() || edit.is_double_sided.is_some() || edit.is_inverted_mask.is_some() {
         if let Some(off) = offsets.section_offset(DRAWABLE_FLAGS_SLOT).filter(|&o| o != 0) {
-            let cur = moc[off as usize + mesh_idx];
-            // Low 2 bits encode blend mode: 0 = Normal, 1 = Additive, 2 = Multiply
-            moc[off as usize + mesh_idx] = (cur & !0x03) | (blend & 0x03);
+            let mut flags = moc[off as usize + mesh_idx];
+            if let Some(blend) = edit.blend_mode {
+                flags = (flags & !0x03) | (blend & 0x03);
+            }
+            if let Some(ds) = edit.is_double_sided {
+                if ds {
+                    flags |= 0x04;
+                } else {
+                    flags &= !0x04;
+                }
+            }
+            if let Some(inv) = edit.is_inverted_mask {
+                if inv {
+                    flags |= 0x08;
+                } else {
+                    flags &= !0x08;
+                }
+            }
+            moc[off as usize + mesh_idx] = flags;
+        }
+    }
+    if edit.clear_masks {
+        if let Some(off) = offsets.section_offset(MASK_COUNTS_SLOT).filter(|&o| o != 0) {
+            write_i32(moc, off as usize + mesh_idx * 4, 0, e);
+        }
+    } else if let Some(src_idx) = edit.copy_masks_from {
+        if src_idx >= counts.art_meshes() as usize {
+            bail!("copy_masks_from index {} out of range", src_idx);
+        }
+        if let (Some(b_off), Some(c_off)) = (
+            offsets.section_offset(MASK_BEGIN_INDICES_SLOT).filter(|&o| o != 0),
+            offsets.section_offset(MASK_COUNTS_SLOT).filter(|&o| o != 0),
+        ) {
+            let src_begin = read_i32(moc, b_off as usize + src_idx * 4, e);
+            let src_cnt = read_i32(moc, c_off as usize + src_idx * 4, e);
+            write_i32(moc, b_off as usize + mesh_idx * 4, src_begin, e);
+            write_i32(moc, c_off as usize + mesh_idx * 4, src_cnt, e);
         }
     }
 
@@ -611,6 +745,16 @@ pub fn edit_moc3_art_mesh(moc: &mut [u8], mesh_idx: usize, edit: &ArtMeshEdit) -
                     write_f32(moc, off as usize + k * 4, v, e);
                 }
             }
+        } else if let Some(mult) = edit.opacity_scale {
+            if let Some(off) = offsets
+                .section_offset(ART_MESH_KEYFORM_OPACITIES_SLOT)
+                .filter(|&o| o != 0)
+            {
+                for k in begin..(begin + cnt).min(total_kfs) {
+                    let cur = read_f32(moc, off as usize + k * 4, e);
+                    write_f32(moc, off as usize + k * 4, (cur * mult).clamp(0.0, 1.0), e);
+                }
+            }
         }
         if let Some(order) = edit.draw_order_set {
             if let Some(off) = offsets
@@ -622,9 +766,49 @@ pub fn edit_moc3_art_mesh(moc: &mut [u8], mesh_idx: usize, edit: &ArtMeshEdit) -
                     write_f32(moc, off as usize + k * 4, v, e);
                 }
             }
+        } else if let Some(delta) = edit.draw_order_delta {
+            if let Some(off) = offsets
+                .section_offset(ART_MESH_KEYFORM_DRAW_ORDERS_SLOT)
+                .filter(|&o| o != 0)
+            {
+                for k in begin..(begin + cnt).min(total_kfs) {
+                    let cur = read_f32(moc, off as usize + k * 4, e);
+                    write_f32(moc, off as usize + k * 4, (cur + delta).clamp(0.0, 1000.0), e);
+                }
+            }
         }
 
-        if edit.translate_xy.is_some() || edit.scale_xy.is_some() {
+        if let Some(ref exact_verts) = edit.set_vertices {
+            let vcnt_off = offsets.section_offset(VERTEX_COUNTS_SLOT).unwrap_or(0) as usize;
+            let pos_begin_off = offsets
+                .section_offset(KEYFORM_POSITION_BEGIN_INDICES_SLOT)
+                .unwrap_or(0) as usize;
+            let pos_xy_off = offsets
+                .section_offset(KEYFORM_POSITION_XYS_SLOT)
+                .unwrap_or(0) as usize;
+            let total_pos = counts.keyform_positions() as usize;
+            if vcnt_off != 0 && pos_begin_off != 0 && pos_xy_off != 0 {
+                let vcnt = read_i32(moc, vcnt_off + mesh_idx * 4, e).max(0) as usize;
+                if exact_verts.len() != vcnt {
+                    bail!(
+                        "set_vertices length ({}) does not match ArtMesh vertex_count ({})",
+                        exact_verts.len(),
+                        vcnt
+                    );
+                }
+                for k in begin..(begin + cnt).min(total_kfs) {
+                    let pbegin = read_i32(moc, pos_begin_off + k * 4, e).max(0) as usize;
+                    if vcnt == 0 || pbegin + vcnt * 2 > total_pos {
+                        continue;
+                    }
+                    for (vi, &[wx, wy]) in exact_verts.iter().enumerate() {
+                        let o = pos_xy_off + (pbegin + vi * 2) * 4;
+                        write_f32(moc, o, wx, e);
+                        write_f32(moc, o + 4, -wy, e);
+                    }
+                }
+            }
+        } else if edit.translate_xy.is_some() || edit.scale_xy.is_some() || edit.rotate_deg.is_some() {
             let vcnt_off = offsets.section_offset(VERTEX_COUNTS_SLOT).unwrap_or(0) as usize;
             let pos_begin_off = offsets
                 .section_offset(KEYFORM_POSITION_BEGIN_INDICES_SLOT)
@@ -637,36 +821,70 @@ pub fn edit_moc3_art_mesh(moc: &mut [u8], mesh_idx: usize, edit: &ArtMeshEdit) -
                 let vcnt = read_i32(moc, vcnt_off + mesh_idx * 4, e).max(0) as usize;
                 let [dx, dy] = edit.translate_xy.unwrap_or([0.0, 0.0]);
                 let [sx, sy] = edit.scale_xy.unwrap_or([1.0, 1.0]);
+                let rot_rad = edit.rotate_deg.unwrap_or(0.0).to_radians();
+                let (sin_r, cos_r) = rot_rad.sin_cos();
+                let do_rot = rot_rad.abs() > 1e-6;
                 for k in begin..(begin + cnt).min(total_kfs) {
                     let pbegin = read_i32(moc, pos_begin_off + k * 4, e).max(0) as usize;
                     if vcnt == 0 || pbegin + vcnt * 2 > total_pos {
                         continue;
                     }
-                    // Compute centroid for scaling
+                    // Compute centroid in world space (Y-up = -raw_y)
                     let mut cx = 0.0f32;
                     let mut cy = 0.0f32;
                     for vi in 0..vcnt {
                         let o = pos_xy_off + (pbegin + vi * 2) * 4;
                         cx += read_f32(moc, o, e);
-                        cy += read_f32(moc, o + 4, e);
+                        cy += -read_f32(moc, o + 4, e);
                     }
                     cx /= vcnt as f32;
                     cy /= vcnt as f32;
                     for vi in 0..vcnt {
                         let o = pos_xy_off + (pbegin + vi * 2) * 4;
-                        let x = read_f32(moc, o, e);
-                        let y = read_f32(moc, o + 4, e);
-                        write_f32(moc, o, (x - cx) * sx + cx + dx, e);
+                        let wx = read_f32(moc, o, e);
+                        let wy = -read_f32(moc, o + 4, e);
+                        let mut lx = (wx - cx) * sx;
+                        let mut ly = (wy - cy) * sy;
+                        if do_rot {
+                            let rx = lx * cos_r - ly * sin_r;
+                            let ry = lx * sin_r + ly * cos_r;
+                            lx = rx;
+                            ly = ry;
+                        }
+                        write_f32(moc, o, lx + cx + dx, e);
                         // moc3 stores Y-down raw keyform positions (mocari outputs -y as Y-up world)
-                        write_f32(moc, o + 4, (y - cy) * sy + cy - dy, e);
+                        write_f32(moc, o + 4, -(ly + cy + dy), e);
                     }
                 }
             }
         }
     }
 
-    // Rebind mesh UVs onto a target UV rect `[u0, v0, u1, v1]`
-    if let Some([tu0, tv0, tu1, tv1]) = edit.uv_rect_set {
+    // Set explicit per-vertex UVs or rebind mesh UVs onto a target UV rect `[u0, v0, u1, v1]`
+    if let Some(ref exact_uvs) = edit.set_uvs {
+        let vcnt_off = offsets.section_offset(VERTEX_COUNTS_SLOT).unwrap_or(0) as usize;
+        let uv_begin_off = offsets.section_offset(UV_BEGIN_INDICES_SLOT).unwrap_or(0) as usize;
+        let uv_xy_off = offsets.section_offset(UV_XYS_SLOT).unwrap_or(0) as usize;
+        let total_uvs = counts.uvs() as usize;
+        if vcnt_off != 0 && uv_begin_off != 0 && uv_xy_off != 0 {
+            let vcnt = read_i32(moc, vcnt_off + mesh_idx * 4, e).max(0) as usize;
+            let ubegin = read_i32(moc, uv_begin_off + mesh_idx * 4, e).max(0) as usize;
+            if exact_uvs.len() != vcnt {
+                bail!(
+                    "set_uvs length ({}) does not match ArtMesh vertex_count ({})",
+                    exact_uvs.len(),
+                    vcnt
+                );
+            }
+            if vcnt > 0 && ubegin + vcnt * 2 <= total_uvs {
+                for (vi, &[u, v]) in exact_uvs.iter().enumerate() {
+                    let o = uv_xy_off + (ubegin + vi * 2) * 4;
+                    write_f32(moc, o, u, e);
+                    write_f32(moc, o + 4, v, e);
+                }
+            }
+        }
+    } else if let Some([tu0, tv0, tu1, tv1]) = edit.uv_rect_set {
         let vcnt_off = offsets.section_offset(VERTEX_COUNTS_SLOT).unwrap_or(0) as usize;
         let uv_begin_off = offsets.section_offset(UV_BEGIN_INDICES_SLOT).unwrap_or(0) as usize;
         let uv_xy_off = offsets.section_offset(UV_XYS_SLOT).unwrap_or(0) as usize;
@@ -724,6 +942,12 @@ pub fn add_moc3_quad_art_mesh(moc: &mut Vec<u8>, spec: &NewArtMeshSpec) -> Resul
         .filter(|&p| p < old_parts)
         .map(|p| p as i32)
         .unwrap_or(-1);
+    let old_deformers = counts.deformers() as usize;
+    let parent_deformer_i32 = spec
+        .parent_deformer_idx
+        .filter(|&d| d < old_deformers)
+        .map(|d| d as i32)
+        .unwrap_or(-1);
 
     let to_i32 = |v: i32| match e {
         Endianness::Little => v.to_le_bytes(),
@@ -745,7 +969,7 @@ pub fn add_moc3_quad_art_mesh(moc: &mut Vec<u8>, spec: &NewArtMeshSpec) -> Resul
     relocate_and_append_section(moc, ART_MESH_IS_VISIBLE_SLOT, old_meshes * 4, &to_i32(1), e)?;
     relocate_and_append_section(moc, ART_MESH_IS_ENABLED_SLOT, old_meshes * 4, &to_i32(1), e)?;
     relocate_and_append_section(moc, DRAWABLE_PARENT_PART_INDICES_SLOT, old_meshes * 4, &to_i32(parent_part_i32), e)?;
-    relocate_and_append_section(moc, ART_MESH_PARENT_DEFORMER_INDICES_SLOT, old_meshes * 4, &to_i32(-1), e)?;
+    relocate_and_append_section(moc, ART_MESH_PARENT_DEFORMER_INDICES_SLOT, old_meshes * 4, &to_i32(parent_deformer_i32), e)?;
     relocate_and_append_section(moc, TEXTURE_INDICES_SLOT, old_meshes * 4, &to_i32(spec.texture_index.max(0)), e)?;
     // Bit 2 (0x04) = double-sided so new quad is visible under any winding/culling
     relocate_and_append_section(moc, DRAWABLE_FLAGS_SLOT, old_meshes, &[(spec.blend_flags & 0x03) | 0x04], e)?;
@@ -996,4 +1220,241 @@ pub fn restore_moc3_mesh_uvs(
         restored += 1;
     }
     Ok(restored)
+}
+
+/// Edit a Live2D Parameter's ID, min, max, and/or default value directly inside `.moc3`.
+pub fn edit_moc3_parameter(moc: &mut [u8], param_idx: usize, edit: &Moc3ParameterEdit) -> Result<()> {
+    let header = Moc3Header::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let offsets = Moc3SectionOffsets::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let counts = Moc3CountInfo::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let e = header.endianness();
+    let param_count = counts.parameters() as usize;
+    if param_idx >= param_count {
+        bail!("Parameter index {} out of range ({})", param_idx, param_count);
+    }
+    if let Some(ref new_id) = edit.new_id {
+        let base = offsets
+            .section_offset(PARAMETER_IDS_SLOT)
+            .filter(|&o| o != 0)
+            .ok_or_else(|| anyhow!("Missing PARAMETER_IDS slot"))? as usize;
+        let enc = encode_str64(new_id);
+        moc[base + param_idx * STR64_SIZE..base + (param_idx + 1) * STR64_SIZE]
+            .copy_from_slice(&enc);
+    }
+    if let Some(max_v) = edit.max_value {
+        let base = offsets
+            .section_offset(PARAMETER_MAX_VALUES_SLOT)
+            .filter(|&o| o != 0)
+            .ok_or_else(|| anyhow!("Missing PARAMETER_MAX_VALUES slot"))? as usize;
+        write_f32(moc, base + param_idx * 4, max_v, e);
+    }
+    if let Some(min_v) = edit.min_value {
+        let base = offsets
+            .section_offset(PARAMETER_MIN_VALUES_SLOT)
+            .filter(|&o| o != 0)
+            .ok_or_else(|| anyhow!("Missing PARAMETER_MIN_VALUES slot"))? as usize;
+        write_f32(moc, base + param_idx * 4, min_v, e);
+    }
+    if let Some(def_v) = edit.default_value {
+        let base = offsets
+            .section_offset(PARAMETER_DEFAULT_VALUES_SLOT)
+            .filter(|&o| o != 0)
+            .ok_or_else(|| anyhow!("Missing PARAMETER_DEFAULT_VALUES slot"))? as usize;
+        write_f32(moc, base + param_idx * 4, def_v, e);
+    }
+    Ok(())
+}
+
+fn read_str64(bytes: &[u8], off: usize) -> String {
+    if off + STR64_SIZE > bytes.len() {
+        return String::new();
+    }
+    let slice = &bytes[off..off + STR64_SIZE];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(STR64_SIZE);
+    String::from_utf8_lossy(&slice[..end]).into_owned()
+}
+
+/// Inspect `.moc3` binary header, counts, and deformer hierarchy directly.
+pub fn inspect_moc3_structure(moc: &[u8]) -> Result<Moc3StructureSummary> {
+    let header = Moc3Header::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let offsets = Moc3SectionOffsets::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let counts = Moc3CountInfo::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let e = header.endianness();
+
+    let deformer_count = counts.deformers() as usize;
+    let part_count = counts.parts() as usize;
+    let id_off = offsets.section_offset(DEFORMER_IDS_SLOT).unwrap_or(0) as usize;
+    let vis_off = offsets.section_offset(DEFORMER_IS_VISIBLE_SLOT).unwrap_or(0) as usize;
+    let en_off = offsets.section_offset(DEFORMER_IS_ENABLED_SLOT).unwrap_or(0) as usize;
+    let ppart_off = offsets.section_offset(DEFORMER_PARENT_PART_INDICES_SLOT).unwrap_or(0) as usize;
+    let pdef_off = offsets.section_offset(DEFORMER_PARENT_DEFORMER_INDICES_SLOT).unwrap_or(0) as usize;
+    let type_off = offsets.section_offset(DEFORMER_TYPES_SLOT).unwrap_or(0) as usize;
+
+    let mut deformers = Vec::with_capacity(deformer_count);
+    for i in 0..deformer_count {
+        let id = if id_off != 0 {
+            read_str64(moc, id_off + i * STR64_SIZE)
+        } else {
+            format!("Deformer{}", i)
+        };
+        let is_visible = if vis_off != 0 && vis_off + (i + 1) * 4 <= moc.len() {
+            read_i32(moc, vis_off + i * 4, e) != 0
+        } else {
+            true
+        };
+        let is_enabled = if en_off != 0 && en_off + (i + 1) * 4 <= moc.len() {
+            read_i32(moc, en_off + i * 4, e) != 0
+        } else {
+            true
+        };
+        let parent_part_idx = if ppart_off != 0 && ppart_off + (i + 1) * 4 <= moc.len() {
+            let v = read_i32(moc, ppart_off + i * 4, e);
+            usize::try_from(v).ok().filter(|&p| p < part_count)
+        } else {
+            None
+        };
+        let parent_deformer_idx = if pdef_off != 0 && pdef_off + (i + 1) * 4 <= moc.len() {
+            let v = read_i32(moc, pdef_off + i * 4, e);
+            usize::try_from(v).ok().filter(|&d| d < deformer_count)
+        } else {
+            None
+        };
+        let deformer_type = if type_off != 0 && type_off + (i + 1) * 4 <= moc.len() {
+            match read_i32(moc, type_off + i * 4, e) {
+                0 => "Warp",
+                1 => "Rotation",
+                _ => "Unknown",
+            }
+        } else {
+            "Unknown"
+        };
+        deformers.push(Moc3DeformerMeta {
+            index: i,
+            id,
+            deformer_type,
+            is_visible,
+            is_enabled,
+            parent_part_idx,
+            parent_deformer_idx,
+        });
+    }
+
+    Ok(Moc3StructureSummary {
+        version: moc.get(4).copied().unwrap_or(0),
+        endianness: match e {
+            Endianness::Little => "little",
+            Endianness::Big => "big",
+        },
+        byte_size: moc.len(),
+        part_count,
+        deformer_count,
+        warp_deformer_count: counts.warp_deformers() as usize,
+        rotation_deformer_count: counts.rotation_deformers() as usize,
+        art_mesh_count: counts.art_meshes() as usize,
+        parameter_count: counts.parameters() as usize,
+        art_mesh_keyform_count: counts.art_mesh_keyforms() as usize,
+        uv_count: counts.uvs() as usize,
+        position_index_count: counts.position_indices() as usize,
+        draw_order_group_count: counts.draw_order_groups() as usize,
+        deformers,
+    })
+}
+
+/// Inspect low-level binary properties for every ArtMesh in `.moc3`.
+pub fn inspect_all_moc3_drawables_meta(moc: &[u8]) -> Result<Vec<Moc3DrawableBinaryMeta>> {
+    let header = Moc3Header::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let offsets = Moc3SectionOffsets::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let counts = Moc3CountInfo::parse(moc).map_err(|e| anyhow!("{}", e))?;
+    let e = header.endianness();
+
+    let mesh_count = counts.art_meshes() as usize;
+    let def_count = counts.deformers() as usize;
+    let total_kfs = counts.art_mesh_keyforms() as usize;
+
+    let pdef_off = offsets.section_offset(ART_MESH_PARENT_DEFORMER_INDICES_SLOT).unwrap_or(0) as usize;
+    let vis_off = offsets.section_offset(ART_MESH_IS_VISIBLE_SLOT).unwrap_or(0) as usize;
+    let en_off = offsets.section_offset(ART_MESH_IS_ENABLED_SLOT).unwrap_or(0) as usize;
+    let flags_off = offsets.section_offset(DRAWABLE_FLAGS_SLOT).unwrap_or(0) as usize;
+    let vcnt_off = offsets.section_offset(VERTEX_COUNTS_SLOT).unwrap_or(0) as usize;
+    let icnt_off = offsets.section_offset(POSITION_INDEX_COUNTS_SLOT).unwrap_or(0) as usize;
+    let mcnt_off = offsets.section_offset(MASK_COUNTS_SLOT).unwrap_or(0) as usize;
+    let kf_begin_off = offsets.section_offset(ART_MESH_KEYFORM_BEGIN_INDICES_SLOT).unwrap_or(0) as usize;
+    let kf_count_off = offsets.section_offset(ART_MESH_KEYFORM_COUNTS_SLOT).unwrap_or(0) as usize;
+    let kf_op_off = offsets.section_offset(ART_MESH_KEYFORM_OPACITIES_SLOT).unwrap_or(0) as usize;
+    let kf_do_off = offsets.section_offset(ART_MESH_KEYFORM_DRAW_ORDERS_SLOT).unwrap_or(0) as usize;
+
+    let mut out = Vec::with_capacity(mesh_count);
+    for i in 0..mesh_count {
+        let parent_deformer_idx = if pdef_off != 0 && pdef_off + (i + 1) * 4 <= moc.len() {
+            let v = read_i32(moc, pdef_off + i * 4, e);
+            usize::try_from(v).ok().filter(|&d| d < def_count)
+        } else {
+            None
+        };
+        let is_visible = if vis_off != 0 && vis_off + (i + 1) * 4 <= moc.len() {
+            read_i32(moc, vis_off + i * 4, e) != 0
+        } else {
+            true
+        };
+        let is_enabled = if en_off != 0 && en_off + (i + 1) * 4 <= moc.len() {
+            read_i32(moc, en_off + i * 4, e) != 0
+        } else {
+            true
+        };
+        let flags = if flags_off != 0 && flags_off + i < moc.len() {
+            moc[flags_off + i]
+        } else {
+            0
+        };
+        let vertex_count = if vcnt_off != 0 && vcnt_off + (i + 1) * 4 <= moc.len() {
+            read_i32(moc, vcnt_off + i * 4, e).max(0) as usize
+        } else {
+            0
+        };
+        let index_count = if icnt_off != 0 && icnt_off + (i + 1) * 4 <= moc.len() {
+            read_i32(moc, icnt_off + i * 4, e).max(0) as usize
+        } else {
+            0
+        };
+        let mask_count = if mcnt_off != 0 && mcnt_off + (i + 1) * 4 <= moc.len() {
+            read_i32(moc, mcnt_off + i * 4, e).max(0) as usize
+        } else {
+            0
+        };
+        let (keyform_count, keyform_opacities, keyform_draw_orders) =
+            if kf_begin_off != 0 && kf_count_off != 0 {
+                let begin = read_i32(moc, kf_begin_off + i * 4, e).max(0) as usize;
+                let cnt = read_i32(moc, kf_count_off + i * 4, e).max(0) as usize;
+                let end = (begin + cnt).min(total_kfs);
+                let mut ops = Vec::with_capacity(end.saturating_sub(begin));
+                let mut dos = Vec::with_capacity(end.saturating_sub(begin));
+                for k in begin..end {
+                    if kf_op_off != 0 && kf_op_off + (k + 1) * 4 <= moc.len() {
+                        ops.push(read_f32(moc, kf_op_off + k * 4, e));
+                    }
+                    if kf_do_off != 0 && kf_do_off + (k + 1) * 4 <= moc.len() {
+                        dos.push(read_f32(moc, kf_do_off + k * 4, e));
+                    }
+                }
+                (cnt, ops, dos)
+            } else {
+                (0, Vec::new(), Vec::new())
+            };
+
+        out.push(Moc3DrawableBinaryMeta {
+            parent_deformer_idx,
+            is_visible,
+            is_enabled,
+            is_double_sided: (flags & 0x04) != 0,
+            is_inverted_mask: (flags & 0x08) != 0,
+            blend_mode: flags & 0x03,
+            vertex_count,
+            index_count,
+            keyform_count,
+            keyform_opacities,
+            keyform_draw_orders,
+            mask_count,
+        });
+    }
+    Ok(out)
 }

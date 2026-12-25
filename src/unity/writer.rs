@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::unity::{
     bundle::BundleHeader,
+    mesh::{apply_decoded_mesh_to_unity_value, DecodedUnityMesh},
     serialized::UnityValue,
     UnityModPackage,
 };
@@ -32,24 +33,33 @@ pub struct UnityModPatch {
     pub texture_replacements: HashMap<i64, (u32, u32, Vec<u8>)>,
     /// TextAsset PathID -> new UTF-8 text content
     pub text_replacements: HashMap<i64, String>,
+    /// TextAsset PathID -> raw binary bytes content (preserves non-UTF-8 binary TextAssets)
+    pub text_binary_replacements: HashMap<i64, Vec<u8>>,
+    /// Unity 3D Mesh PathID -> replacement decoded mesh geometry/normals/UVs/indices
+    pub mesh_replacements: HashMap<i64, DecodedUnityMesh>,
     /// CubismMoc / raw MOC3 bytes replacement
     pub moc3_replacement: Option<Vec<u8>>,
     /// Live2D CubismParameter name -> new default `Value`
     pub cubism_param_defaults: HashMap<String, f32>,
     /// Live2D CubismPart name -> new `Opacity` (0.0..=1.0)
     pub cubism_part_opacities: HashMap<String, f32>,
-    /// Generic TypeTree-serialized object binary overrides: `(sf_index, path_id) -> raw_bytes`
+    /// Generic TypeTree-serialized or raw object binary overrides: `(sf_index, path_id) -> raw_bytes`
     pub raw_object_overrides: HashMap<(usize, i64), Vec<u8>>,
+    /// UnityFS resource stream overrides (e.g. `.resS`, `.resource`): `resource_name -> raw_bytes`
+    pub raw_resource_overrides: HashMap<String, Vec<u8>>,
 }
 
 impl UnityModPatch {
     pub fn total_edit_count(&self) -> usize {
         self.texture_replacements.len()
             + self.text_replacements.len()
+            + self.text_binary_replacements.len()
+            + self.mesh_replacements.len()
             + usize::from(self.moc3_replacement.is_some())
             + self.cubism_param_defaults.len()
             + self.cubism_part_opacities.len()
             + self.raw_object_overrides.len()
+            + self.raw_resource_overrides.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -59,10 +69,13 @@ impl UnityModPatch {
     pub fn clear(&mut self) {
         self.texture_replacements.clear();
         self.text_replacements.clear();
+        self.text_binary_replacements.clear();
+        self.mesh_replacements.clear();
         self.moc3_replacement = None;
         self.cubism_param_defaults.clear();
         self.cubism_part_opacities.clear();
         self.raw_object_overrides.clear();
+        self.raw_resource_overrides.clear();
     }
 }
 
@@ -85,8 +98,11 @@ pub fn save_patched_unity_mod(
     output_path: &Path,
     compression: BundleCompression,
 ) -> Result<usize> {
-    // Clone mutable resource map (.resS streams)
+    // Clone mutable resource map (.resS streams) and apply explicit raw resource overrides
     let mut resources: HashMap<String, Vec<u8>> = pkg.resources.clone();
+    for (rname, rbytes) in &patch.raw_resource_overrides {
+        resources.insert(rname.clone(), rbytes.clone());
+    }
     let mut per_sf_overrides: Vec<HashMap<i64, Vec<u8>>> =
         vec![HashMap::new(); pkg.serialized_files.len()];
 
@@ -97,7 +113,7 @@ pub fn save_patched_unity_mod(
         }
     }
 
-    let mut modified_objects = patch.raw_object_overrides.len();
+    let mut modified_objects = patch.raw_object_overrides.len() + patch.raw_resource_overrides.len();
 
     // Pick primary .resS node name (if bundle has one) for writing modified Texture2D streams
     let primary_ress_name: Option<String> = pkg
@@ -167,7 +183,7 @@ pub fn save_patched_unity_mod(
         modified_objects += 1;
     }
 
-    // 2. Apply TextAsset replacements (e.g. physics3.json, scripts, configs)
+    // 2. Apply TextAsset replacements (UTF-8 text & raw binary)
     for (&text_pid, new_text) in &patch.text_replacements {
         let Some(entry) = pkg.assets.iter().find(|a| a.path_id == text_pid && a.class_id == 49) else {
             continue;
@@ -178,6 +194,33 @@ pub fn save_patched_unity_mod(
         val.set_field("m_Script", UnityValue::String(new_text.clone()));
         let serialized = sf.write_object_value(obj, &val)?;
         per_sf_overrides[entry.sf_index].insert(text_pid, serialized);
+        modified_objects += 1;
+    }
+
+    for (&text_pid, raw_bytes) in &patch.text_binary_replacements {
+        let Some(entry) = pkg.assets.iter().find(|a| a.path_id == text_pid && a.class_id == 49) else {
+            continue;
+        };
+        let sf = &pkg.serialized_files[entry.sf_index];
+        let obj = &sf.objects[entry.obj_index];
+        let mut val = sf.read_object_value(obj)?;
+        val.set_field("m_Script", UnityValue::Bytes(raw_bytes.clone()));
+        let serialized = sf.write_object_value(obj, &val)?;
+        per_sf_overrides[entry.sf_index].insert(text_pid, serialized);
+        modified_objects += 1;
+    }
+
+    // 2.5 Apply 3D Mesh replacements (e.g. .obj import or repacked UV baking)
+    for (&mesh_pid, mesh) in &patch.mesh_replacements {
+        let Some(entry) = pkg.assets.iter().find(|a| a.path_id == mesh_pid && a.class_id == 43) else {
+            continue;
+        };
+        let sf = &pkg.serialized_files[entry.sf_index];
+        let obj = &sf.objects[entry.obj_index];
+        let mut val = sf.read_object_value(obj)?;
+        apply_decoded_mesh_to_unity_value(mesh, &mut val)?;
+        let serialized = sf.write_object_value(obj, &val)?;
+        per_sf_overrides[entry.sf_index].insert(mesh_pid, serialized);
         modified_objects += 1;
     }
 
@@ -401,8 +444,11 @@ pub fn write_unity_fs(
     out.extend_from_slice(&(info_uncomp.len() as u32).to_be_bytes());
     out.extend_from_slice(&flags.to_be_bytes());
 
-    // UnityFS v7+ header alignment before BlocksInfo
-    if fmt_ver >= 7 {
+    // UnityFS v7+ and Unity 2019.4.15+ / 2020.3+ / 2021+ v6 header alignment before BlocksInfo
+    let needs_header_align = fmt_ver >= 7
+        || (!orig_header.unity_revision.is_empty()
+            && crate::unity::bundle::unity_revision_needs_align(&orig_header.unity_revision));
+    if needs_header_align {
         let rem = out.len() % 16;
         if rem != 0 {
             out.resize(out.len() + (16 - rem), 0);

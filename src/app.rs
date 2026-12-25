@@ -8,12 +8,15 @@ use crate::editor::{
     l2d_slot_to_mod_tex_idx, mod_tex_idx_to_l2d_slot, ModEditSession, RegionEditLayer,
     RegionGroupingMode, TextureAdjustments, TextureUvRegion,
 };
+use crate::host::{find_own_main_hwnd, HostCommand, HostController};
 use crate::live2d::moc3_edit::{ArtMeshEdit, NewArtMeshSpec};
 use crate::mod_loader::{load_mod_from_path, LoadedMod, ModKind};
 use crate::renderer::{
     live2d_cpu::render_live2d_rgba,
     live2d_gl::{build_live2d_mvp, Live2dFrameSnapshot, Live2dGlRenderer},
+    live2d_wgpu::{Live2dWgpuCallback, WgpuTargetFormat},
     mesh_gl::{Mesh3dFrame, Mesh3dGlRenderer},
+    mesh_wgpu::Mesh3dWgpuCallback,
 };
 use crate::unity::{writer::BundleCompression, HierarchyNode};
 
@@ -173,6 +176,7 @@ pub struct ModPreviewApp {
     active_tab: MainTab,
     toast: Option<(String, bool, Instant)>,
 
+    use_wgpu: bool,
     live2d_gl: Arc<Mutex<Option<Live2dGlRenderer>>>,
     mesh3d_gl: Arc<Mutex<Option<Mesh3dGlRenderer>>>,
 
@@ -267,12 +271,36 @@ pub struct ModPreviewApp {
     tex_edit_rev: u64,
     show_save_modal: bool,
     save_compression: BundleCompression,
+
+    // Unified Host / Runtime MCP state (stateless, no persistent config)
+    host: Arc<HostController>,
+    show_mcp_modal: bool,
+    mcp_port_buf: String,
 }
 
 impl ModPreviewApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_path: Option<PathBuf>,
+        host: Arc<HostController>,
+    ) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
         configure_studio_style(&cc.egui_ctx);
+
+        // Register only the target format at startup; wgpu pipelines compile lazily on first use
+        // so the initial GUI window paints immediately without a ~1.3s DX12 PSO compile pause.
+        let mut use_wgpu = false;
+        if let Some(ref wgpu_state) = cc.wgpu_render_state {
+            let mut renderer = wgpu_state.renderer.write();
+            renderer
+                .callback_resources
+                .insert(WgpuTargetFormat(wgpu_state.target_format));
+            use_wgpu = true;
+        }
+
+        host.mark_gui_started(cc.egui_ctx.clone());
+        host.set_gui_visible(true);
+        let port_buf = host.configured_mcp_port().to_string();
 
         let live2d_renderer = cc.gl.as_ref().and_then(|gl| Live2dGlRenderer::new(gl).ok());
         let mesh3d_renderer = cc.gl.as_ref().and_then(|gl| Mesh3dGlRenderer::new(gl).ok());
@@ -283,6 +311,7 @@ impl ModPreviewApp {
             generation: 0,
             active_tab: MainTab::Live2d,
             toast: None,
+            use_wgpu,
             live2d_gl: Arc::new(Mutex::new(live2d_renderer)),
             mesh3d_gl: Arc::new(Mutex::new(mesh3d_renderer)),
             l2d_zoom: 1.0,
@@ -360,6 +389,9 @@ impl ModPreviewApp {
             tex_edit_rev: 0,
             show_save_modal: false,
             save_compression: BundleCompression::Lz4,
+            host,
+            show_mcp_modal: false,
+            mcp_port_buf: port_buf,
         };
 
         if let Some(p) = initial_path {
@@ -702,6 +734,38 @@ impl ModPreviewApp {
                             .unwrap_or(0);
                         let edit_cnt = self.editor.edit_count() + live_l2d_cnt;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mcp_port = self.host.actual_port();
+                            let mcp_on = self.host.is_mcp_enabled() && mcp_port != 0;
+                            let mcp_lbl = if mcp_on {
+                                format!("● MCP :{}", mcp_port)
+                            } else {
+                                "○ MCP 未开启".to_string()
+                            };
+                            let mcp_btn = egui::Button::new(
+                                egui::RichText::new(mcp_lbl)
+                                    .size(11.5)
+                                    .color(if mcp_on { ACCENT_EMERALD } else { TEXT_SECONDARY }),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .fill(if self.show_mcp_modal { ACCENT_FILL } else { BG_BTN })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if mcp_on {
+                                    ACCENT_EMERALD.linear_multiply(0.6)
+                                } else {
+                                    BORDER_STRONG
+                                },
+                            ))
+                            .corner_radius(7.0);
+                            if ui
+                                .add(mcp_btn)
+                                .on_hover_text("开启 / 停止并配置本地 MCP 服务")
+                                .clicked()
+                            {
+                                self.mcp_port_buf = self.host.configured_mcp_port().to_string();
+                                self.show_mcp_modal = !self.show_mcp_modal;
+                            }
+
                             let save_label = if edit_cnt > 0 {
                                 format!("保存新 Mod ({})", edit_cnt)
                             } else {
@@ -737,6 +801,40 @@ impl ModPreviewApp {
                                     .size(13.0)
                                     .color(TEXT_PRIMARY),
                             );
+                        });
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mcp_port = self.host.actual_port();
+                            let mcp_on = self.host.is_mcp_enabled() && mcp_port != 0;
+                            let mcp_lbl = if mcp_on {
+                                format!("● MCP :{}", mcp_port)
+                            } else {
+                                "○ MCP 未开启".to_string()
+                            };
+                            let mcp_btn = egui::Button::new(
+                                egui::RichText::new(mcp_lbl)
+                                    .size(12.0)
+                                    .color(if mcp_on { ACCENT_EMERALD } else { TEXT_PRIMARY }),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .fill(if self.show_mcp_modal { ACCENT_FILL } else { BG_BTN })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if mcp_on {
+                                    ACCENT_EMERALD.linear_multiply(0.6)
+                                } else {
+                                    BORDER_STRONG
+                                },
+                            ))
+                            .corner_radius(7.0);
+                            if ui
+                                .add(mcp_btn)
+                                .on_hover_text("开启 / 停止并配置本地 MCP 服务")
+                                .clicked()
+                            {
+                                self.mcp_port_buf = self.host.configured_mcp_port().to_string();
+                                self.show_mcp_modal = !self.show_mcp_modal;
+                            }
                         });
                     }
                 });
@@ -2004,6 +2102,7 @@ impl ModPreviewApp {
                                         add_mesh_req = Some(NewArtMeshSpec {
                                             id: self.new_mesh_id.clone(),
                                             parent_part_idx: self.new_mesh_part,
+                                            parent_deformer_idx: None,
                                             texture_index: tex_slot as i32,
                                             world_rect: [cx - hw, cy - hh, cx + hw, cy + hh],
                                             uv_rect,
@@ -2300,6 +2399,7 @@ impl ModPreviewApp {
                                                             scale_xy: need_scale
                                                                 .then_some([self.edit_mesh_scale, self.edit_mesh_scale]),
                                                             uv_rect_set: uv_set,
+                                                            ..Default::default()
                                                         },
                                                     ));
                                                     self.editing_mesh_idx = None;
@@ -2569,20 +2669,25 @@ impl ModPreviewApp {
                     };
 
                 if let Some(snapshot) = snapshot {
-                    let renderer = Arc::clone(&self.live2d_gl);
-                    let cb = egui::PaintCallback {
-                        rect,
-                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
-                            move |_info, painter| {
-                                if let Ok(mut guard) = renderer.lock() {
-                                    if let Some(ref mut r) = *guard {
-                                        r.paint(painter.gl(), &snapshot);
+                    if self.use_wgpu {
+                        ui.painter()
+                            .add(Live2dWgpuCallback::new_paint_callback(rect, snapshot));
+                    } else {
+                        let renderer = Arc::clone(&self.live2d_gl);
+                        let cb = egui::PaintCallback {
+                            rect,
+                            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                                move |_info, painter| {
+                                    if let Ok(mut guard) = renderer.lock() {
+                                        if let Some(ref mut r) = *guard {
+                                            r.paint(painter.gl(), &snapshot);
+                                        }
                                     }
-                                }
-                            },
-                        )),
-                    };
-                    ui.painter().add(cb);
+                                },
+                            )),
+                        };
+                        ui.painter().add(cb);
+                    }
                 }
 
                 // Floating Top-Left Glass HUD
@@ -2793,7 +2898,14 @@ impl ModPreviewApp {
                     }
                 }
 
-                ctx.request_repaint();
+                let needs_repaint = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|m| m.live2d.as_ref())
+                    .is_some_and(|l2d| l2d.needs_continuous_repaint(target_look));
+                if needs_repaint {
+                    ctx.request_repaint();
+                }
             });
 
         if let Some((pid, disp, parent)) = add_part_req {
@@ -3140,20 +3252,28 @@ impl ModPreviewApp {
                 };
 
                 if let Some(frame) = frame {
-                    let renderer = Arc::clone(&self.mesh3d_gl);
-                    let cb = egui::PaintCallback {
-                        rect,
-                        callback: Arc::new(eframe::egui_glow::CallbackFn::new(
-                            move |_info, painter| {
-                                if let Ok(mut guard) = renderer.lock() {
-                                    if let Some(ref mut r) = *guard {
-                                        r.paint(painter.gl(), &frame);
+                    if self.use_wgpu {
+                        ui.painter().add(Mesh3dWgpuCallback::new_paint_callback(
+                            rect,
+                            ctx.pixels_per_point(),
+                            frame,
+                        ));
+                    } else {
+                        let renderer = Arc::clone(&self.mesh3d_gl);
+                        let cb = egui::PaintCallback {
+                            rect,
+                            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                                move |_info, painter| {
+                                    if let Ok(mut guard) = renderer.lock() {
+                                        if let Some(ref mut r) = *guard {
+                                            r.paint(painter.gl(), &frame);
+                                        }
                                     }
-                                }
-                            },
-                        )),
-                    };
-                    ui.painter().add(cb);
+                                },
+                            )),
+                        };
+                        ui.painter().add(cb);
+                    }
                 }
             });
 
@@ -4705,6 +4825,7 @@ impl ModPreviewApp {
                     Some(NewArtMeshSpec {
                         id: format!("ArtMesh_{}", sp.name),
                         parent_part_idx: None,
+                        parent_deformer_idx: None,
                         texture_index: slot as i32,
                         world_rect: [cx - hw, cy - hh, cx + hw, cy + hh],
                         uv_rect: uvr,
@@ -5604,10 +5725,278 @@ impl ModPreviewApp {
             }
         }
     }
+    fn draw_mcp_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_mcp_modal {
+            return;
+        }
+        let mut open = self.show_mcp_modal;
+        let mut pending_toast: Option<(String, bool)> = None;
+        let mut do_hide = false;
+        let mut do_quit = false;
+
+        let exe_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "mod-previewer.exe".to_string());
+        let mcp_on = self.host.is_mcp_enabled();
+        let actual_port = self.host.actual_port();
+        let preview_port = self
+            .mcp_port_buf
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1024)
+            .unwrap_or_else(|| self.host.configured_mcp_port());
+        let mcp_url = self
+            .host
+            .mcp_url()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", preview_port));
+
+        egui::Window::new("MCP 服务控制")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size([460.0, 310.0])
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_PANEL)
+                    .corner_radius(14.0)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_STRONG))
+                    .inner_margin(18.0),
+            )
+            .show(ctx, |ui| {
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if mcp_on { "●" } else { "○" })
+                                .color(if mcp_on { ACCENT_EMERALD } else { TEXT_MUTED }),
+                        );
+                        ui.label(
+                            egui::RichText::new(if mcp_on {
+                                format!("MCP 服务运行中 (127.0.0.1:{})", actual_port)
+                            } else {
+                                "MCP 服务未开启".to_string()
+                            })
+                            .strong()
+                            .size(13.0)
+                            .color(if mcp_on { ACCENT_EMERALD } else { TEXT_PRIMARY }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if mcp_on {
+                                let stop_btn = egui::Button::new(
+                                    egui::RichText::new("停止 MCP")
+                                        .size(12.0)
+                                        .color(ACCENT_ROSE),
+                                )
+                                .fill(egui::Color32::from_rgb(48, 22, 30))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    ACCENT_ROSE.linear_multiply(0.7),
+                                ))
+                                .corner_radius(6.0);
+                                if ui.add(stop_btn).clicked() {
+                                    match self.host.disable_mcp() {
+                                        Ok(_) => {
+                                            pending_toast =
+                                                Some(("已停止本地 MCP 服务".to_string(), false))
+                                        }
+                                        Err(e) => {
+                                            pending_toast =
+                                                Some((format!("停止失败: {}", e), true))
+                                        }
+                                    }
+                                }
+                            } else if accent_button(ui, "开启 MCP 服务").clicked() {
+                                match self.mcp_port_buf.trim().parse::<u16>() {
+                                    Ok(p) if p >= 1024 => match self.host.enable_mcp(p) {
+                                        Ok(bound) => {
+                                            self.mcp_port_buf = bound.to_string();
+                                            pending_toast = Some((
+                                                format!("MCP 服务已启动: 127.0.0.1:{}", bound),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            pending_toast =
+                                                Some((format!("启动失败: {}", e), true))
+                                        }
+                                    },
+                                    _ => {
+                                        pending_toast = Some((
+                                            "请输入 1024–65535 之间的端口号".to_string(),
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("监听端口").size(12.0).color(TEXT_SECONDARY));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.mcp_port_buf)
+                                .desired_width(76.0),
+                        );
+                        if mcp_on && studio_small_button(ui, "应用新端口").clicked() {
+                            match self.mcp_port_buf.trim().parse::<u16>() {
+                                Ok(p) if p >= 1024 => match self.host.enable_mcp(p) {
+                                    Ok(bound) => {
+                                        self.mcp_port_buf = bound.to_string();
+                                        pending_toast = Some((
+                                            format!("MCP 已切换监听 127.0.0.1:{}", bound),
+                                            false,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        pending_toast =
+                                            Some((format!("切换端口失败: {}", e), true))
+                                    }
+                                },
+                                _ => {
+                                    pending_toast =
+                                        Some(("请输入 1024–65535 之间的端口号".to_string(), true));
+                                }
+                            }
+                        }
+                        ui.monospace(egui::RichText::new(&mcp_url).size(11.0).color(ACCENT));
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if studio_small_button(ui, "复制 HTTP 地址").clicked() {
+                            ctx.copy_text(mcp_url.clone());
+                            pending_toast = Some((format!("已复制 {}", mcp_url), false));
+                        }
+                        if studio_small_button(ui, "复制 HTTP 配置").clicked() {
+                            let snippet = serde_json::to_string_pretty(&serde_json::json!({
+                                "mcpServers": {
+                                    "mod-previewer": {
+                                        "url": mcp_url
+                                    }
+                                }
+                            }))
+                            .unwrap_or_default();
+                            ctx.copy_text(snippet);
+                            pending_toast = Some(("已复制 HTTP MCP 配置 JSON".to_string(), false));
+                        }
+                        if studio_small_button(ui, "复制 Stdio 配置").clicked() {
+                            let snippet = serde_json::to_string_pretty(&serde_json::json!({
+                                "mcpServers": {
+                                    "mod-previewer": {
+                                        "command": exe_path,
+                                        "args": ["--mcp"]
+                                    }
+                                }
+                            }))
+                            .unwrap_or_default();
+                            ctx.copy_text(snippet);
+                            pending_toast = Some(("已复制 Stdio MCP 配置 JSON".to_string(), false));
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "开启 MCP 后，关闭窗口会自动最小化到系统托盘继续提供服务；未开启 MCP 时关闭窗口直接退出。",
+                        )
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if mcp_on && studio_button(ui, "隐藏到系统托盘").clicked() {
+                        do_hide = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let quit_btn = egui::Button::new(
+                            egui::RichText::new("完全退出程序")
+                                .strong()
+                                .size(12.0)
+                                .color(ACCENT_ROSE),
+                        )
+                        .fill(egui::Color32::from_rgb(48, 22, 30))
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_ROSE.linear_multiply(0.75)))
+                        .corner_radius(7.0);
+                        if ui.add(quit_btn).clicked() {
+                            do_quit = true;
+                        }
+                    });
+                });
+            });
+
+        self.show_mcp_modal = open;
+        if let Some((msg, err)) = pending_toast {
+            self.set_status(msg, err);
+        }
+        if do_hide {
+            self.show_mcp_modal = false;
+            self.host.request_hide_gui();
+        }
+        if do_quit {
+            self.show_mcp_modal = false;
+            self.host.request_quit();
+        }
+    }
+
+    fn process_host_events(&mut self, ctx: &egui::Context) -> bool {
+        if self.host.native_hwnd() == 0 {
+            let hwnd = find_own_main_hwnd();
+            if hwnd != 0 {
+                self.host.set_native_hwnd(hwnd);
+            }
+        }
+
+        for cmd in self.host.drain_commands() {
+            match cmd {
+                HostCommand::ShowGui(path_opt) => {
+                    self.host.set_gui_visible(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if let Some(p) = path_opt {
+                        self.open_path(&p);
+                    }
+                }
+                HostCommand::HideGui => {
+                    self.host.set_gui_visible(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                HostCommand::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return false;
+                }
+            }
+        }
+
+        // When MCP is active, closing the GUI window hides it to the system tray so MCP stays online.
+        // When MCP is OFF, closing the GUI window exits the application normally.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.host.is_force_quit() && self.host.is_mcp_enabled() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.host.request_hide_gui();
+                return false;
+            }
+        }
+
+        self.host.is_gui_visible()
+    }
 }
 
 impl eframe::App for ModPreviewApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_DEEP.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.process_host_events(ctx) {
+            return;
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_time).as_secs_f32();
         self.last_frame_time = now;
@@ -5637,11 +6026,13 @@ impl eframe::App for ModPreviewApp {
         }
 
         self.draw_save_modal(ctx);
+        self.draw_mcp_modal(ctx);
         self.draw_toast(ctx);
         self.handle_file_drops(ctx);
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.host.shutdown_all();
         if let Some(gl) = gl {
             if let Ok(mut guard) = self.live2d_gl.lock() {
                 if let Some(ref mut r) = *guard {

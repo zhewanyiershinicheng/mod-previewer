@@ -13,12 +13,9 @@ path = "src/lib.rs"
 name = "mod-previewer"
 path = "src/main.rs"
 
-[[bin]]
-name = "mod-previewer-mcp"
-path = "src/bin/mod-previewer-mcp.rs"
-
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "glow", "x11", "wayland"] }
+wgpu = { version = "24", features = ["dx12", "metal", "wgsl"] }
 egui = "0.31"
 glow = "0.16"
 rfd = "0.15"
@@ -35,6 +32,13 @@ anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
 
+[profile.dev]
+debug = false
+strip = true
+
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
